@@ -50,13 +50,13 @@
     return `<div class="empty-state"><b>${esc(title)}</b><p>${esc(description)}</p>${action}</div>`;
   }
   function bindCards(root=view) {
-    root.querySelectorAll('[data-item]:not([data-item^="tmdb:"])').forEach(el=>el.addEventListener('click',e=>{
+    root.querySelectorAll('[data-item]').forEach(el=>el.addEventListener('click',e=>{
       if(e.target.closest('[data-save]')) return;
       el.dataset.item.startsWith('tmdb:') ? openTmdbDetails(el.dataset.item.slice(5)) : openDetails(el.dataset.item,el.dataset.type);
     }));
-    root.querySelectorAll('[data-save]:not([data-save^="tmdb:"])').forEach(btn=>btn.addEventListener('click',e=>{
+    root.querySelectorAll('[data-save]').forEach(btn=>btn.addEventListener('click',e=>{
       e.stopPropagation(); const id=btn.dataset.save;
-      const item=state.tmdbItems.find(x=>String(x.id)===id) || state.catalogs.flatMap(c=>c.metas||[]).find(x=>String(x.id)===id) || state.currentMeta;
+      const rawTmdb=state.tmdbItems.find(x=>'tmdb:'+x.id===id); const item=(rawTmdb?normalizeTmdb(rawTmdb):null) || state.catalogs.flatMap(c=>c.metas||[]).find(x=>String(x.id)===id) || state.currentMeta;
       if(state.watchlist.some(x=>x.id===id)) state.watchlist=state.watchlist.filter(x=>x.id!==id);
       else if(item) state.watchlist.push({...item,id});
       else { toast('Open this title first to save it.'); return; }
@@ -204,7 +204,7 @@
           tmdbRow('Top rated Indian movies','discover/movie?with_origin_country=IN&sort_by=vote_average.desc&vote_count.gte=100&region=IN'),
           tmdbRow('Upcoming movies','movie/upcoming?region=IN')
         ]);
-        $('#tmdb-home').innerHTML=rows.join(''); bindTmdbCards($('#tmdb-home'));
+        $('#tmdb-home').innerHTML=rows.join(''); bindCards($('#tmdb-home'));
       } catch(e) { $('#tmdb-home').innerHTML=empty('TMDB is not connected',e.message,'<a class="button primary" href="#settings">Add API key in Settings</a>'); }
     } else {
       $('#tmdb-home').innerHTML=empty('Connect TMDB to explore movies','Add your TMDB API key in Settings. It stays in this browser only.','<a class="button primary" href="#settings">Open Settings</a>');
@@ -240,7 +240,7 @@
       sections.push('<section><div class="section-head"><div><h2>Addon results</h2><p>From your connected sources</p></div></div><div class="media-grid">'+(metas.map(card).join('')||empty('No addon matches','No search-enabled addon returned a match.'))+'</div></section>');
     } catch(e) { sections.push(empty('Addon search unavailable',e.message)); }
     target.innerHTML=sections.join('')||empty('No results','Nothing matched your search.');
-    bindTmdbCards(target); bindCards(target);
+    bindCards(target);
   }
   function renderWatchlist() {
     view.innerHTML=`<div class="page-heading"><div><div class="eyebrow">YOUR PERSONAL COLLECTION</div><h1 class="page-title">Watchlist</h1><p class="page-subtitle">Saved in this browser on this device.</p></div></div><div class="media-grid">${state.watchlist.length?state.watchlist.map(card).join(''):empty('Your watchlist is waiting','Tap the heart on any title to keep it close.')}</div>`;
