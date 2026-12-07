@@ -50,11 +50,11 @@
     return `<div class="empty-state"><b>${esc(title)}</b><p>${esc(description)}</p>${action}</div>`;
   }
   function bindCards(root=view) {
-    root.querySelectorAll('[data-item]').forEach(el=>el.addEventListener('click',e=>{
+    root.querySelectorAll('[data-item]:not([data-item^="tmdb:"])').forEach(el=>el.addEventListener('click',e=>{
       if(e.target.closest('[data-save]')) return;
       el.dataset.item.startsWith('tmdb:') ? openTmdbDetails(el.dataset.item.slice(5)) : openDetails(el.dataset.item,el.dataset.type);
     }));
-    root.querySelectorAll('[data-save]').forEach(btn=>btn.addEventListener('click',e=>{
+    root.querySelectorAll('[data-save]:not([data-save^="tmdb:"])').forEach(btn=>btn.addEventListener('click',e=>{
       e.stopPropagation(); const id=btn.dataset.save;
       const item=state.tmdbItems.find(x=>String(x.id)===id) || state.catalogs.flatMap(c=>c.metas||[]).find(x=>String(x.id)===id) || state.currentMeta;
       if(state.watchlist.some(x=>x.id===id)) state.watchlist=state.watchlist.filter(x=>x.id!==id);
