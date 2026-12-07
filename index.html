@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#090a12">
+  <meta name="description" content="NavPlay — your personal streaming library, powered by addons you choose.">
+  <title>NavPlay — Your cinema, your way</title>
+  <link rel="icon" href="./assets/favicon.svg" type="image/svg+xml">
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="preconnect" href="https://image.tmdb.org">
+  <link rel="stylesheet" href="./styles.css">
+  <script defer src="https://cdn.jsdelivr.net/npm/hls.js@1.5.18/dist/hls.min.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/dashjs@4.7.4/dist/dash.all.min.js"></script>
+  <script defer src="./app.js"></script>
+</head>
+<body>
+  <div class="ambient ambient-one"></div><div class="ambient ambient-two"></div>
+  <div class="app-shell">
+    <aside class="sidebar glass">
+      <a class="brand" href="#home" aria-label="NavPlay home"><span class="brand-mark">N</span><span>nav<span class="brand-light">play</span><small>YOUR CINEMA SPACE</small></span></a>
+      <div class="nav-label">DISCOVER</div>
+      <nav class="primary-nav">
+        <a href="#home" data-route="home" class="nav-link active"><span>⌂</span> Home</a>
+        <a href="#discover" data-route="discover" class="nav-link"><span>◈</span> Discover</a>
+        <a href="#search" data-route="search" class="nav-link"><span>⌕</span> Search</a>
+        <a href="#watchlist" data-route="watchlist" class="nav-link"><span>♡</span> Watchlist <i id="watch-count"></i></a>
+      </nav>
+      <div class="nav-label nav-label-spaced">YOUR SPACE</div>
+      <nav class="primary-nav">
+        <a href="#addons" data-route="addons" class="nav-link"><span>▦</span> Addons <i id="addon-count"></i></a>
+        <a href="#settings" data-route="settings" class="nav-link"><span>⚙</span> Settings</a>
+      </nav>
+      <div class="sidebar-bottom">
+        <div class="mini-status"><span class="status-dot"></span><span><b id="addon-status">No addons yet</b><small>Your sources, your choice</small></span></div>
+        <button class="profile-chip" id="about-button"><span class="profile-avatar">N</span><span><b>NavPlay</b><small>About & legal</small></span><span class="more">···</span></button>
+      </div>
+    </aside>
+    <main class="main-area">
+      <header class="topbar">
+        <div class="mobile-brand"><span class="brand-mark">N</span><b>nav<span class="brand-light">play</span></b></div>
+        <div class="breadcrumb" id="breadcrumb">Your space <span>/</span> Home</div>
+        <div class="top-actions"><button class="icon-button" id="quick-search" title="Search">⌕</button><button class="add-source-button" id="quick-add">＋ <span>Add source</span></button></div>
+      </header>
+      <section id="view" class="view" aria-live="polite"></section>
+      <footer class="footer">NAVPLAY <span>•</span> A personal media interface. Bring sources you are authorized to access.</footer>
+    </main>
+  </div>
+  <nav class="mobile-nav">
+    <a href="#home" data-route="home" class="active"><span>⌂</span>Home</a><a href="#discover" data-route="discover"><span>◈</span>Discover</a><a href="#search" data-route="search"><span>⌕</span>Search</a><a href="#watchlist" data-route="watchlist"><span>♡</span>Saved</a><a href="#addons" data-route="addons"><span>▦</span>Addons</a>
+  </nav>
+  <div id="modal-root"></div>
+  <div id="toast-root" class="toast-root"></div>
+</body>
+</html>
