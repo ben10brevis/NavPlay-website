@@ -12,7 +12,7 @@
   const state = {
     addons: store.get('addons', []), watchlist: store.get('watchlist', []),
     theme: store.get('theme', 'midnight'), catalogs: [], currentMeta: null,
-    activeStreams: [], route: 'home', searchTimer: null
+    activeStreams: [], route: 'home', searchTimer: null, tmdbItems: []
   };
   const view = $('#view'), modalRoot = $('#modal-root');
   const titleCase = s => String(s||'').replace(/[-_]/g,' ').replace(/\b\w/g, x=>x.toUpperCase());
@@ -52,11 +52,11 @@
   function bindCards(root=view) {
     root.querySelectorAll('[data-item]').forEach(el=>el.addEventListener('click',e=>{
       if(e.target.closest('[data-save]')) return;
-      openDetails(el.dataset.item,el.dataset.type);
+      el.dataset.item.startsWith('tmdb:') ? openTmdbDetails(el.dataset.item.slice(5)) : openDetails(el.dataset.item,el.dataset.type);
     }));
     root.querySelectorAll('[data-save]').forEach(btn=>btn.addEventListener('click',e=>{
       e.stopPropagation(); const id=btn.dataset.save;
-      const item=state.catalogs.flatMap(c=>c.metas||[]).find(x=>String(x.id)===id) || state.currentMeta;
+      const item=state.tmdbItems.find(x=>String(x.id)===id) || state.catalogs.flatMap(c=>c.metas||[]).find(x=>String(x.id)===id) || state.currentMeta;
       if(state.watchlist.some(x=>x.id===id)) state.watchlist=state.watchlist.filter(x=>x.id!==id);
       else if(item) state.watchlist.push({...item,id});
       else { toast('Open this title first to save it.'); return; }
@@ -114,6 +114,59 @@
     }));
     return results.filter(r=>r.status==='fulfilled').map(r=>r.value);
   }
+
+  function tmdbKey() { return store.get('tmdbApiKey','').trim(); }
+  async function tmdbFetch(path) {
+    const key=tmdbKey();
+    if(!key) throw new Error('Add your TMDB API key in Settings to load movie discovery.');
+    const url=new URL('https://api.themoviedb.org/3/'+path.replace(/^\\//,''));
+    url.searchParams.set('api_key',key);
+    const response=await fetch(url.href,{headers:{Accept:'application/json'}});
+    if(!response.ok) throw new Error('TMDB request failed (HTTP '+response.status+'). Check the API key in Settings.');
+    return response.json();
+  }
+  const tmdbPoster = path => path ? 'https://image.tmdb.org/t/p/w500'+path : '';
+  const tmdbBackdrop = path => path ? 'https://image.tmdb.org/t/p/w1280'+path : '';
+  function normalizeTmdb(item) {
+    return {id:'tmdb:'+item.id,type:'movie',name:item.title||item.original_title||'Untitled',poster:tmdbPoster(item.poster_path),background:tmdbBackdrop(item.backdrop_path),releaseInfo:(item.release_date||'').slice(0,4),year:(item.release_date||'').slice(0,4),imdbRating:item.vote_average?Number(item.vote_average).toFixed(1):'',description:item.overview||'',genres:[],_tmdbId:item.id};
+  }
+  function tmdbCard(item) {
+    const m=normalizeTmdb(item), saved=state.watchlist.some(x=>String(x.id)===m.id);
+    return `<article class="media-card" data-item="${esc(m.id)}" data-type="movie"><div class="poster">${m.poster?'<img loading="lazy" src="'+esc(m.poster)+'" alt="" onerror="this.style.display=\\'none\\'">':'<div class="poster-placeholder">'+esc(m.name)+'</div>'}<span class="poster-badge">MOVIE</span><button class="poster-save" data-save="${esc(m.id)}" title="Save to watchlist">${saved?'♥':'♡'}</button></div><div class="media-title" title="${esc(m.name)}">${esc(m.name)}</div><div class="media-meta">${esc(m.year)}${m.imdbRating?' · ★ '+esc(m.imdbRating):''}</div></article>`;
+  }
+  function bindTmdbCards(root=view) {
+    root.querySelectorAll('[data-item^="tmdb:"]').forEach(el=>el.addEventListener('click',e=>{
+      if(e.target.closest('[data-save]')) return;
+      openTmdbDetails(el.dataset.item.slice(5));
+    }));
+    root.querySelectorAll('[data-save^="tmdb:"]').forEach(btn=>btn.addEventListener('click',e=>{
+      e.stopPropagation(); const id=btn.dataset.save;
+      const item=state.tmdbItems.find(x=>'tmdb:'+x.id===id);
+      if(state.watchlist.some(x=>String(x.id)===id)) state.watchlist=state.watchlist.filter(x=>String(x.id)!==id);
+      else if(item) state.watchlist.push(normalizeTmdb(item));
+      store.set('watchlist',state.watchlist); btn.textContent=state.watchlist.some(x=>String(x.id)===id)?'♥':'♡'; updateCounts();
+    }));
+  }
+  async function tmdbRow(title,path) {
+    const data=await tmdbFetch(path); const items=(data.results||[]).filter(x=>x.poster_path);
+    state.tmdbItems.push(...items);
+    return `<section class="tmdb-section"><div class="section-head"><div><h2>${esc(title)}</h2><p>Powered by TMDB</p></div></div><div class="poster-rail">${items.slice(0,18).map(tmdbCard).join('')||empty('No titles yet','TMDB returned no results for this row.')}</div></section>`;
+  }
+  async function openTmdbDetails(id) {
+    view.innerHTML=empty('Loading movie…','Fetching movie details from TMDB.');
+    try {
+      const data=await tmdbFetch('movie/'+encodeURIComponent(id)+'?append_to_response=external_ids');
+      const meta=normalizeTmdb(data);
+      meta.id='tmdb:'+data.id; meta.genres=(data.genres||[]).map(g=>g.name);
+      meta.releaseInfo=data.release_date||meta.releaseInfo;
+      meta.description=data.overview||'No overview available.';
+      meta._tmdbId=data.id; state.currentMeta=meta;
+      view.innerHTML=`<div class="detail-layout tmdb-detail"><div>${meta.poster?'<img class="detail-poster" src="'+esc(meta.poster)+'" alt="">':'<div class="poster poster-placeholder">No artwork</div>'}</div><div class="detail-content"><div class="eyebrow">TMDB · INDIAN & WORLD CINEMA</div><h1>${esc(meta.name)}</h1><div class="detail-tags"><span class="tag">${esc(meta.releaseInfo||'')}</span>${meta.imdbRating?'<span class="tag">★ '+esc(meta.imdbRating)+'</span>':''}<span class="tag">${esc(data.original_language||'').toUpperCase()}</span>${meta.genres.slice(0,4).map(g=>'<span class="tag">'+esc(g)+'</span>').join('')}</div><p>${esc(meta.description)}</p><div class="hero-actions"><button class="button primary" id="load-streams">▶ Find streams in addons</button><button class="button secondary" id="detail-save">${state.watchlist.some(x=>String(x.id)===meta.id)?'♥ Saved':'♡ Add to watchlist'}</button></div><p class="hint">Addon lookup uses the TMDB ID format <b>tmdb:${esc(data.id)}</b>. Results depend on addon support and availability.</p><div id="streams-area"></div></div></div>`;
+      $('#detail-save').onclick=()=>{if(state.watchlist.some(x=>String(x.id)===meta.id))state.watchlist=state.watchlist.filter(x=>String(x.id)!==meta.id);else state.watchlist.push({...meta});store.set('watchlist',state.watchlist);updateCounts();$('#detail-save').textContent=state.watchlist.some(x=>String(x.id)===meta.id)?'♥ Saved':'♡ Add to watchlist';};
+      $('#load-streams').onclick=()=>loadStreams(meta);
+    } catch(e) { view.innerHTML=empty('Could not load movie',e.message); }
+  }
+
   function getCatalogs() {
     return state.addons.filter(a=>a.enabled!==false).flatMap(addon=>(addon.manifest.catalogs||[]).map(c=>({addon,c})));
   }
@@ -137,27 +190,57 @@
     return catalogs.map(c=>`<section><div class="section-head"><div><h2>${esc(c.c.name)}</h2><p>${esc(c.addon.manifest.name)} · ${esc(c.c.type)}</p></div></div><div class="media-grid">${c.metas.length?c.metas.map(card).join(''):empty('No titles returned','This catalog is currently empty.')}</div></section>`).join('');
   }
   async function renderHome() {
-    view.innerHTML=`<section class="hero"><div class="hero-content"><div class="eyebrow">A NEW WAY TO WATCH</div><h1>Your cinema.<br>On your terms.</h1><p>One beautiful space for the movies and series you love. Bring your own compatible addons and build a library that feels like yours.</p><div class="hero-actions"><a class="button primary" href="#discover">Explore library ↗</a><button class="button secondary" data-open-add>＋ Add a source</button></div></div><div class="hero-orb"></div></section><div id="home-catalogs"><div class="section-head"><div><h2>Your library</h2><p>Loading catalogs from your connected addons…</p></div></div></div>`;
-    $('#home-catalogs').innerHTML=catalogMarkup(await loadCatalogs());
-    bindCards();
+    state.tmdbItems=[];
+    view.innerHTML=`<section class="hero tmdb-hero"><div class="hero-content"><div class="eyebrow">TELUGU FIRST · PAN-INDIA CINEMA</div><h1>Every story.<br>One screen.</h1><p>Discover Telugu, Tamil, Hindi, Malayalam, Kannada and movies from around the world — then find streams through your compatible addons.</p><div class="hero-actions"><a class="button primary" href="#search">Search all movies ↗</a><button class="button secondary" data-open-add>＋ Add a source</button></div></div><div class="hero-orb"></div></section><div id="tmdb-home"><div class="empty-state"><b>Loading your cinema</b><p>Fetching Pan-India movie discovery…</p></div></div><div id="home-catalogs"></div>`;
+    if(tmdbKey()) {
+      try {
+        const rows=await Promise.all([
+          tmdbRow('Trending in India','trending/movie/week?region=IN'),
+          tmdbRow('Telugu cinema','discover/movie?with_origin_country=IN&with_original_language=te&sort_by=popularity.desc&region=IN'),
+          tmdbRow('Tamil cinema','discover/movie?with_origin_country=IN&with_original_language=ta&sort_by=popularity.desc&region=IN'),
+          tmdbRow('Hindi cinema','discover/movie?with_origin_country=IN&with_original_language=hi&sort_by=popularity.desc&region=IN'),
+          tmdbRow('Malayalam cinema','discover/movie?with_origin_country=IN&with_original_language=ml&sort_by=popularity.desc&region=IN'),
+          tmdbRow('Kannada cinema','discover/movie?with_origin_country=IN&with_original_language=kn&sort_by=popularity.desc&region=IN'),
+          tmdbRow('Top rated Indian movies','discover/movie?with_origin_country=IN&sort_by=vote_average.desc&vote_count.gte=100&region=IN'),
+          tmdbRow('Upcoming movies','movie/upcoming?region=IN')
+        ]);
+        $('#tmdb-home').innerHTML=rows.join(''); bindTmdbCards($('#tmdb-home'));
+      } catch(e) { $('#tmdb-home').innerHTML=empty('TMDB is not connected',e.message,'<a class="button primary" href="#settings">Add API key in Settings</a>'); }
+    } else {
+      $('#tmdb-home').innerHTML=empty('Connect TMDB to explore movies','Add your TMDB API key in Settings. It stays in this browser only.','<a class="button primary" href="#settings">Open Settings</a>');
+    }
+    $('#home-catalogs').innerHTML='<div class="section-head"><div><h2>Your addon library</h2><p>Catalogs from your connected sources</p></div></div>'+catalogMarkup(await loadCatalogs());
+    bindCards($('#home-catalogs'));
   }
   async function renderDiscover() {
     view.innerHTML=`<div class="page-heading"><div><div class="eyebrow">FIND YOUR NEXT FAVOURITE</div><h1 class="page-title">Discover</h1><p class="page-subtitle">Explore catalogs provided by your installed addons.</p></div><button class="button secondary" data-open-add>＋ Add source</button></div><div id="discover-catalogs">${empty('Loading your catalogs','Fetching catalog lists from enabled addons…')}</div>`;
     $('#discover-catalogs').innerHTML=catalogMarkup(await loadCatalogs()); bindCards();
   }
   async function renderSearch() {
-    view.innerHTML=`<div class="page-heading"><div><div class="eyebrow">FIND SOMETHING GOOD</div><h1 class="page-title">Search</h1><p class="page-subtitle">Search across addons that expose the standard search extra.</p></div></div><div class="search-bar"><input id="search-input" class="field" placeholder="Search movies, series, people…" autocomplete="off"><button id="search-submit" class="button primary">Search</button></div><div id="search-results"></div>`;
+    view.innerHTML=`<div class="page-heading"><div><div class="eyebrow">FIND SOMETHING GOOD</div><h1 class="page-title">Search all movies</h1><p class="page-subtitle">Search TMDB's global movie catalogue and your connected addon catalogs.</p></div></div><div class="search-bar"><input id="search-input" class="field" placeholder="Search any movie title…" autocomplete="off"><button id="search-submit" class="button primary">Search</button></div><div id="search-results"></div>`;
     $('#search-input').addEventListener('keydown',e=>{if(e.key==='Enter') runSearch();});
     $('#search-submit').addEventListener('click',runSearch);
     if(state.lastSearch){$('#search-input').value=state.lastSearch;runSearch();}
+    else if(!tmdbKey()) $('#search-results').innerHTML=empty('TMDB search is ready to connect','Add your API key in Settings to search the full movie catalogue.','<a class="button primary" href="#settings">Open Settings</a>');
   }
   async function runSearch() {
     const q=$('#search-input')?.value.trim(); if(!q)return; state.lastSearch=q;
-    const target=$('#search-results'); target.innerHTML=empty('Searching…','Asking compatible addon catalogs for results.');
-    const results=await loadCatalogs(q);
-    const metas=results.flatMap(c=>c.metas.map(m=>({...m,_addon:c.addon.manifest.name})));
-    target.innerHTML=metas.length?'<div class="media-grid">'+metas.map(card).join('')+'</div>':empty('No matching titles','No search-enabled catalog returned a match. Some addons do not support search.');
-    bindCards(target);
+    const target=$('#search-results'); target.innerHTML=empty('Searching…','Searching TMDB and connected addons.');
+    const sections=[];
+    try {
+      if(tmdbKey()) {
+        const data=await tmdbFetch('search/movie?query='+encodeURIComponent(q)+'&include_adult=false&region=IN');
+        state.tmdbItems=data.results||[];
+        sections.push('<section><div class="section-head"><div><h2>Movies from TMDB</h2><p>'+state.tmdbItems.length+' result(s)</p></div></div><div class="media-grid">'+(state.tmdbItems.map(tmdbCard).join('')||empty('No TMDB matches','Try another title.'))+'</div></section>');
+      }
+    } catch(e) { sections.push(empty('TMDB search failed',e.message)); }
+    try {
+      const results=await loadCatalogs(q);
+      const metas=results.flatMap(c=>c.metas.map(m=>({...m,_addon:c.addon.manifest.name})));
+      sections.push('<section><div class="section-head"><div><h2>Addon results</h2><p>From your connected sources</p></div></div><div class="media-grid">'+(metas.map(card).join('')||empty('No addon matches','No search-enabled addon returned a match.'))+'</div></section>');
+    } catch(e) { sections.push(empty('Addon search unavailable',e.message)); }
+    target.innerHTML=sections.join('')||empty('No results','Nothing matched your search.');
+    bindTmdbCards(target); bindCards(target);
   }
   function renderWatchlist() {
     view.innerHTML=`<div class="page-heading"><div><div class="eyebrow">YOUR PERSONAL COLLECTION</div><h1 class="page-title">Watchlist</h1><p class="page-subtitle">Saved in this browser on this device.</p></div></div><div class="media-grid">${state.watchlist.length?state.watchlist.map(card).join(''):empty('Your watchlist is waiting','Tap the heart on any title to keep it close.')}</div>`;
@@ -169,10 +252,14 @@
     view.querySelectorAll('[data-remove-addon]').forEach(b=>b.onclick=()=>{state.addons.splice(+b.dataset.removeAddon,1);store.set('addons',state.addons);updateCounts();renderAddons();});
   }
   function renderSettings() {
-    view.innerHTML=`<div class="page-heading"><div><div class="eyebrow">TUNE YOUR SPACE</div><h1 class="page-title">Settings</h1><p class="page-subtitle">Your preferences are stored locally in this browser.</p></div></div><div class="settings-grid"><div class="setting-card"><h3>Appearance</h3><p>NavPlay's dark glass interface is designed for low-light viewing.</p><label class="toggle-row">Use reduced motion <input id="reduce-motion" type="checkbox"></label></div><div class="setting-card"><h3>Library data</h3><p>Clear locally stored addons, watchlist and preferences from this browser.</p><button class="button danger" id="clear-data">Clear local data</button></div><div class="setting-card"><h3>Playback</h3><p>Playback is handled by your browser. External HLS/DASH libraries load from jsDelivr when needed.</p><label class="toggle-row">Autoplay next episode <input id="autoplay-next" type="checkbox" disabled></label><p class="hint">Episode autoplay is not enabled yet; this control is reserved for a future release.</p></div><div class="setting-card"><h3>About NavPlay</h3><p>Independent community web client. Not affiliated with NuvioMedia, Stremio or any addon provider.</p><button class="button secondary" id="show-legal">Legal & acknowledgements</button></div></div>`;
+    view.innerHTML=`<div class="page-heading"><div><div class="eyebrow">TUNE YOUR SPACE</div><h1 class="page-title">Settings</h1><p class="page-subtitle">Your preferences and API key are stored locally in this browser.</p></div></div><div class="settings-grid"><div class="setting-card tmdb-settings"><h3>TMDB movie discovery</h3><p>Connect TMDB to show Telugu-first Pan-India movie rows and search the full movie catalogue.</p><label class="field-label" for="tmdb-key">TMDB API key (v3)</label><div class="form-row"><input id="tmdb-key" class="field" type="password" autocomplete="off" placeholder="Paste your TMDB API key"><button class="button primary" id="save-tmdb-key">Save key</button></div><p class="hint">Stored only in this browser's local storage. It is not sent to GitHub or included in the website files. Browser-side API keys can be seen by the person using the browser and in outgoing requests; use a temporary testing key.</p><div class="hero-actions"><button class="button secondary" id="test-tmdb">Test connection</button><button class="button secondary" id="remove-tmdb-key">Remove key</button></div><p class="hint" id="tmdb-status">${tmdbKey()?'A key is saved in this browser.':'No API key saved.'}</p></div><div class="setting-card"><h3>Appearance</h3><p>NavPlay's dark glass interface is designed for low-light viewing.</p><label class="toggle-row">Use reduced motion <input id="reduce-motion" type="checkbox"></label></div><div class="setting-card"><h3>Library data</h3><p>Clear locally stored addons, watchlist and preferences from this browser.</p><button class="button danger" id="clear-data">Clear local data</button></div><div class="setting-card"><h3>Playback</h3><p>Playback is handled by your browser. External HLS/DASH libraries load from jsDelivr when needed.</p><label class="toggle-row">Autoplay next episode <input id="autoplay-next" type="checkbox" disabled></label><p class="hint">Episode autoplay is not enabled yet; this control is reserved for a future release.</p></div><div class="setting-card"><h3>About NavPlay</h3><p>Independent community web client. Not affiliated with NuvioMedia, Stremio or any addon provider.</p><button class="button secondary" id="show-legal">Legal & acknowledgements</button></div></div>`;
+    $('#tmdb-key').value=tmdbKey();
+    $('#save-tmdb-key').onclick=()=>{const key=$('#tmdb-key').value.trim();if(!key){toast('Paste a TMDB API key first.','error');return;}store.set('tmdbApiKey',key);$('#tmdb-status').textContent='Key saved in this browser. Reload Home to load movie rows.';toast('TMDB key saved locally.');};
+    $('#test-tmdb').onclick=async()=>{try{await tmdbFetch('configuration');$('#tmdb-status').textContent='Connection successful — TMDB API key is valid.';toast('TMDB connected.');}catch(e){$('#tmdb-status').textContent=e.message;toast('TMDB connection failed.','error');}};
+    $('#remove-tmdb-key').onclick=()=>{localStorage.removeItem('navplay:tmdbApiKey');$('#tmdb-key').value='';$('#tmdb-status').textContent='TMDB key removed from this browser.';toast('TMDB key removed.');};
     $('#reduce-motion').checked=store.get('reduceMotion',false);
     $('#reduce-motion').onchange=e=>{store.set('reduceMotion',e.target.checked);document.documentElement.style.scrollBehavior=e.target.checked?'auto':'smooth';};
-    $('#clear-data').onclick=()=>confirmAction('Clear all NavPlay data from this browser? This removes addon URLs and your watchlist.',()=>{['addons','watchlist','theme','reduceMotion'].forEach(k=>localStorage.removeItem('navplay:'+k));state.addons=[];state.watchlist=[];updateCounts();renderSettings();toast('Local data cleared.');});
+    $('#clear-data').onclick=()=>confirmAction('Clear all NavPlay data from this browser? This removes addon URLs and your watchlist.',()=>{['addons','watchlist','theme','reduceMotion','tmdbApiKey'].forEach(k=>localStorage.removeItem('navplay:'+k));state.addons=[];state.watchlist=[];updateCounts();renderSettings();toast('Local data cleared.');});
     $('#show-legal').onclick=showLegal;
   }
   async function openDetails(id,type) {
