@@ -1,0 +1,251 @@
+/* NavPlay Web — independent browser client for user-supplied media addons.
+ * Addon transport follows the public Stremio addon protocol. See NOTICE.md.
+ */
+(() => {
+  'use strict';
+  const $ = (s, root=document) => root.querySelector(s);
+  const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  const store = {
+    get(key, fallback) { try { const v=localStorage.getItem('navplay:'+key); return v ? JSON.parse(v) : fallback; } catch { return fallback; } },
+    set(key, value) { try { localStorage.setItem('navplay:'+key, JSON.stringify(value)); } catch { toast('Could not save browser storage.','error'); } }
+  };
+  const state = {
+    addons: store.get('addons', []), watchlist: store.get('watchlist', []),
+    theme: store.get('theme', 'midnight'), catalogs: [], currentMeta: null,
+    activeStreams: [], route: 'home', searchTimer: null
+  };
+  const view = $('#view'), modalRoot = $('#modal-root');
+  const titleCase = s => String(s||'').replace(/[-_]/g,' ').replace(/\b\w/g, x=>x.toUpperCase());
+  function toast(message, type='') {
+    const node=document.createElement('div'); node.className='toast '+type; node.textContent=message;
+    $('#toast-root').append(node); setTimeout(()=>node.remove(),3400);
+  }
+  function updateCounts() {
+    $('#watch-count').textContent=state.watchlist.length||'';
+    $('#addon-count').textContent=state.addons.length||'';
+    $('#addon-status').textContent=state.addons.length ? state.addons.length+' source'+(state.addons.length===1?'':'s')+' connected' : 'No addons yet';
+  }
+  function routeName() {
+    const r=(location.hash||'#home').slice(1).split('?')[0];
+    return ['home','discover','search','watchlist','addons','settings'].includes(r) ? r : 'home';
+  }
+  function setActiveNav(route) {
+    document.querySelectorAll('[data-route]').forEach(a=>a.classList.toggle('active',a.dataset.route===route));
+    const labels={home:'Home',discover:'Discover',search:'Search',watchlist:'Watchlist',addons:'Addons',settings:'Settings'};
+    $('#breadcrumb').innerHTML='Your space <span>/</span> '+labels[route];
+  }
+  function imageUrl(item) { return item?.poster || item?.posterShape || item?.background || ''; }
+  function card(item) {
+    const id=String(item.id||''); const saved=state.watchlist.some(x=>x.id===id);
+    const poster=imageUrl(item);
+    return `<article class="media-card" data-item="${esc(id)}" data-type="${esc(item.type||'movie')}">
+      <div class="poster">${poster?'<img loading="lazy" src="'+esc(poster)+'" alt="" onerror="this.style.display=\'none\'">':'<div class="poster-placeholder">'+esc(item.name||'Untitled')+'</div>'}
+      <span class="poster-badge">${esc((item.type||'movie').toUpperCase())}</span>
+      <button class="poster-save" data-save="${esc(id)}" title="Save to watchlist">${saved?'♥':'♡'}</button></div>
+      <div class="media-title" title="${esc(item.name||'Untitled')}">${esc(item.name||'Untitled')}</div>
+      <div class="media-meta">${esc(item.releaseInfo||item.year||'')}${item.imdbRating?' · ★ '+esc(item.imdbRating):''}</div>
+    </article>`;
+  }
+  function empty(title, description, action='') {
+    return `<div class="empty-state"><b>${esc(title)}</b><p>${esc(description)}</p>${action}</div>`;
+  }
+  function bindCards(root=view) {
+    root.querySelectorAll('[data-item]').forEach(el=>el.addEventListener('click',e=>{
+      if(e.target.closest('[data-save]')) return;
+      openDetails(el.dataset.item,el.dataset.type);
+    }));
+    root.querySelectorAll('[data-save]').forEach(btn=>btn.addEventListener('click',e=>{
+      e.stopPropagation(); const id=btn.dataset.save;
+      const item=state.catalogs.flatMap(c=>c.metas||[]).find(x=>String(x.id)===id) || state.currentMeta;
+      if(state.watchlist.some(x=>x.id===id)) state.watchlist=state.watchlist.filter(x=>x.id!==id);
+      else if(item) state.watchlist.push({...item,id});
+      else { toast('Open this title first to save it.'); return; }
+      store.set('watchlist',state.watchlist); btn.textContent=state.watchlist.some(x=>x.id===id)?'♥':'♡'; updateCounts();
+    }));
+  }
+  function normalizeBase(url) {
+    let u=url.trim(); if(!/^https?:\/\//i.test(u)) u='https://'+u;
+    const parsed=new URL(u);
+    if(!['http:','https:'].includes(parsed.protocol)) throw new Error('Only HTTP and HTTPS addon URLs are supported.');
+    return parsed.href.replace(/\/$/,'');
+  }
+  function manifestUrl(base) {
+    const u=new URL(base);
+    if(!u.pathname.endsWith('/manifest.json')) u.pathname=u.pathname.replace(/\/$/,'')+'/manifest.json';
+    return u.href;
+  }
+  async function fetchJson(url) {
+    const controller=new AbortController(); const timer=setTimeout(()=>controller.abort(),15000);
+    try {
+      const response=await fetch(url,{signal:controller.signal,headers:{Accept:'application/json'}});
+      if(!response.ok) throw new Error('HTTP '+response.status+' from addon');
+      return await response.json();
+    } catch(e) {
+      if(e.name==='AbortError') throw new Error('Request timed out. Check the addon URL and availability.');
+      if(e instanceof TypeError) throw new Error('Could not reach this addon. It may be offline or block browser CORS requests.');
+      throw e;
+    } finally { clearTimeout(timer); }
+  }
+  async function loadManifest(input) {
+    const base=normalizeBase(input); const url=manifestUrl(base);
+    const manifest=await fetchJson(url);
+    if(!manifest || !manifest.id || !manifest.name || !Array.isArray(manifest.resources)) throw new Error('This does not look like a valid Stremio-compatible addon manifest.');
+    return {url,base,manifest,enabled:true,addedAt:Date.now()};
+  }
+  function endpoint(addon, resource, type, id, extra={}) {
+    const u=new URL(addon.url);
+    const suffix='/'+encodeURIComponent(resource)+'/'+encodeURIComponent(type)+'/'+encodeURIComponent(id)+'.json';
+    u.pathname=u.pathname.replace(/\/manifest\.json$/,'').replace(/\/$/,'')+suffix;
+    Object.entries(extra).forEach(([k,v])=>{if(v!==undefined&&v!==null&&v!=='')u.searchParams.set('extra_'+k,String(v));});
+    return u.href;
+  }
+  function supports(addon, resource, type) {
+    const resources=addon.manifest.resources||[];
+    const entry=resources.find(r=>(typeof r==='string'?r:r.name)===resource);
+    if(!entry) return false;
+    const types=typeof entry==='object'&&entry.types ? entry.types : addon.manifest.types;
+    return !types?.length || types.includes(type);
+  }
+  async function requestAll(resource,type,id,extra={}) {
+    const relevant=state.addons.filter(a=>a.enabled!==false&&supports(a,resource,type));
+    const results=await Promise.allSettled(relevant.map(async addon=>{
+      const data=await fetchJson(endpoint(addon,resource,type,id,extra));
+      return {addon,data};
+    }));
+    return results.filter(r=>r.status==='fulfilled').map(r=>r.value);
+  }
+  function getCatalogs() {
+    return state.addons.filter(a=>a.enabled!==false).flatMap(addon=>(addon.manifest.catalogs||[]).map(c=>({addon,c})));
+  }
+  async function loadCatalogs(search='') {
+    const catalogs=getCatalogs(); state.catalogs=[];
+    if(!catalogs.length) return [];
+    const jobs=catalogs.map(async ({addon,c})=>{
+      const extra={};
+      (c.extra||[]).forEach(x=>{if(x.isRequired&&x.name!=='search') extra[x.name]=x.options?.[0]||'';});
+      if(search && (c.extra||[]).some(x=>x.name==='search')) extra.search=search;
+      else if(search) return null;
+      const result=await fetchJson(endpoint(addon,'catalog',c.type,c.id,extra));
+      return {addon,c,metas:result.metas||[]};
+    });
+    const results=await Promise.allSettled(jobs);
+    state.catalogs=results.filter(x=>x.status==='fulfilled'&&x.value).map(x=>x.value);
+    return state.catalogs;
+  }
+  function catalogMarkup(catalogs) {
+    if(!catalogs.length) return empty('Nothing to show yet','Connect an addon that provides catalogs. Your library will appear here.','<button class="button primary" data-open-add>＋ Add your first addon</button>');
+    return catalogs.map(c=>`<section><div class="section-head"><div><h2>${esc(c.c.name)}</h2><p>${esc(c.addon.manifest.name)} · ${esc(c.c.type)}</p></div></div><div class="media-grid">${c.metas.length?c.metas.map(card).join(''):empty('No titles returned','This catalog is currently empty.')}</div></section>`).join('');
+  }
+  async function renderHome() {
+    view.innerHTML=`<section class="hero"><div class="hero-content"><div class="eyebrow">A NEW WAY TO WATCH</div><h1>Your cinema.<br>On your terms.</h1><p>One beautiful space for the movies and series you love. Bring your own compatible addons and build a library that feels like yours.</p><div class="hero-actions"><a class="button primary" href="#discover">Explore library ↗</a><button class="button secondary" data-open-add>＋ Add a source</button></div></div><div class="hero-orb"></div></section><div id="home-catalogs"><div class="section-head"><div><h2>Your library</h2><p>Loading catalogs from your connected addons…</p></div></div></div>`;
+    $('#home-catalogs').innerHTML=catalogMarkup(await loadCatalogs());
+    bindCards();
+  }
+  async function renderDiscover() {
+    view.innerHTML=`<div class="page-heading"><div><div class="eyebrow">FIND YOUR NEXT FAVOURITE</div><h1 class="page-title">Discover</h1><p class="page-subtitle">Explore catalogs provided by your installed addons.</p></div><button class="button secondary" data-open-add>＋ Add source</button></div><div id="discover-catalogs">${empty('Loading your catalogs','Fetching catalog lists from enabled addons…')}</div>`;
+    $('#discover-catalogs').innerHTML=catalogMarkup(await loadCatalogs()); bindCards();
+  }
+  async function renderSearch() {
+    view.innerHTML=`<div class="page-heading"><div><div class="eyebrow">FIND SOMETHING GOOD</div><h1 class="page-title">Search</h1><p class="page-subtitle">Search across addons that expose the standard search extra.</p></div></div><div class="search-bar"><input id="search-input" class="field" placeholder="Search movies, series, people…" autocomplete="off"><button id="search-submit" class="button primary">Search</button></div><div id="search-results"></div>`;
+    $('#search-input').addEventListener('keydown',e=>{if(e.key==='Enter') runSearch();});
+    $('#search-submit').addEventListener('click',runSearch);
+    if(state.lastSearch){$('#search-input').value=state.lastSearch;runSearch();}
+  }
+  async function runSearch() {
+    const q=$('#search-input')?.value.trim(); if(!q)return; state.lastSearch=q;
+    const target=$('#search-results'); target.innerHTML=empty('Searching…','Asking compatible addon catalogs for results.');
+    const results=await loadCatalogs(q);
+    const metas=results.flatMap(c=>c.metas.map(m=>({...m,_addon:c.addon.manifest.name})));
+    target.innerHTML=metas.length?'<div class="media-grid">'+metas.map(card).join('')+'</div>':empty('No matching titles','No search-enabled catalog returned a match. Some addons do not support search.');
+    bindCards(target);
+  }
+  function renderWatchlist() {
+    view.innerHTML=`<div class="page-heading"><div><div class="eyebrow">YOUR PERSONAL COLLECTION</div><h1 class="page-title">Watchlist</h1><p class="page-subtitle">Saved in this browser on this device.</p></div></div><div class="media-grid">${state.watchlist.length?state.watchlist.map(card).join(''):empty('Your watchlist is waiting','Tap the heart on any title to keep it close.')}</div>`;
+    bindCards();
+  }
+  function renderAddons() {
+    view.innerHTML=`<div class="page-heading"><div><div class="eyebrow">MAKE IT YOURS</div><h1 class="page-title">Addons</h1><p class="page-subtitle">Connect compatible sources using their manifest URL.</p></div><button class="button primary" data-open-add>＋ Add addon</button></div><div class="notice">NavPlay runs addon requests directly in your browser. Addons must allow CORS and use HTTPS when this site is served over HTTPS. Only install sources you trust.</div><div class="addon-list">${state.addons.length?state.addons.map((a,i)=>`<article class="addon-item"><div class="addon-icon">${esc((a.manifest.name||'A').slice(0,1).toUpperCase())}</div><div class="addon-info"><b>${esc(a.manifest.name)}</b><p>${esc(a.url)}</p><p>${esc(a.manifest.description||'No description provided')}</p></div><span class="pill">${a.enabled===false?'Disabled':'Connected'}</span><div class="addon-actions"><button class="button secondary" data-toggle-addon="${i}">${a.enabled===false?'Enable':'Disable'}</button><button class="button danger" data-remove-addon="${i}">Remove</button></div></article>`).join(''):empty('No addons connected','Add a compatible manifest URL to populate NavPlay with catalogs and streams.','<button class="button primary" data-open-add>＋ Add addon</button>')}</div><div class="section-head"><div><h2>Compatibility notes</h2><p>What works in the browser</p></div></div><div class="settings-grid"><div class="setting-card"><h3>Stremio protocol</h3><p>Manifest, catalog, metadata and stream requests are supported. Addon subtitle tracks can be attached when returned by the addon.</p></div><div class="setting-card"><h3>Browser playback</h3><p>MP4/WebM and browser-native formats work where supported. HLS and MPEG-DASH use browser playback libraries. Codec and DRM support depend on your browser.</p></div><div class="setting-card"><h3>Native plugins</h3><p>Android/iOS Nuvio scraper plugins, QuickJS native modules and MPV integrations cannot run directly inside a static web page.</p></div><div class="setting-card"><h3>Privacy</h3><p>Your addon URLs, watchlist and preferences stay in this browser's local storage. Requests go directly from your browser to each addon.</p></div></div>`;
+    view.querySelectorAll('[data-toggle-addon]').forEach(b=>b.onclick=()=>{const a=state.addons[+b.dataset.toggleAddon];a.enabled=a.enabled===false;store.set('addons',state.addons);updateCounts();renderAddons();});
+    view.querySelectorAll('[data-remove-addon]').forEach(b=>b.onclick=()=>{state.addons.splice(+b.dataset.removeAddon,1);store.set('addons',state.addons);updateCounts();renderAddons();});
+  }
+  function renderSettings() {
+    view.innerHTML=`<div class="page-heading"><div><div class="eyebrow">TUNE YOUR SPACE</div><h1 class="page-title">Settings</h1><p class="page-subtitle">Your preferences are stored locally in this browser.</p></div></div><div class="settings-grid"><div class="setting-card"><h3>Appearance</h3><p>NavPlay's dark glass interface is designed for low-light viewing.</p><label class="toggle-row">Use reduced motion <input id="reduce-motion" type="checkbox"></label></div><div class="setting-card"><h3>Library data</h3><p>Clear locally stored addons, watchlist and preferences from this browser.</p><button class="button danger" id="clear-data">Clear local data</button></div><div class="setting-card"><h3>Playback</h3><p>Playback is handled by your browser. External HLS/DASH libraries load from jsDelivr when needed.</p><label class="toggle-row">Autoplay next episode <input id="autoplay-next" type="checkbox" disabled></label><p class="hint">Episode autoplay is not enabled yet; this control is reserved for a future release.</p></div><div class="setting-card"><h3>About NavPlay</h3><p>Independent community web client. Not affiliated with NuvioMedia, Stremio or any addon provider.</p><button class="button secondary" id="show-legal">Legal & acknowledgements</button></div></div>`;
+    $('#reduce-motion').checked=store.get('reduceMotion',false);
+    $('#reduce-motion').onchange=e=>{store.set('reduceMotion',e.target.checked);document.documentElement.style.scrollBehavior=e.target.checked?'auto':'smooth';};
+    $('#clear-data').onclick=()=>confirmAction('Clear all NavPlay data from this browser? This removes addon URLs and your watchlist.',()=>{['addons','watchlist','theme','reduceMotion'].forEach(k=>localStorage.removeItem('navplay:'+k));state.addons=[];state.watchlist=[];updateCounts();renderSettings();toast('Local data cleared.');});
+    $('#show-legal').onclick=showLegal;
+  }
+  async function openDetails(id,type) {
+    view.innerHTML=empty('Loading title…','Fetching metadata and stream availability.');
+    const results=await requestAll('meta',type,id);
+    let meta=results.map(x=>x.data.meta).find(Boolean);
+    if(!meta) meta=state.catalogs.flatMap(c=>c.metas||[]).find(m=>String(m.id)===String(id));
+    if(!meta){view.innerHTML=empty('Details unavailable','No connected addon returned metadata for this title.');return;}
+    state.currentMeta=meta;
+    const poster=imageUrl(meta);
+    view.innerHTML=`<div class="detail-layout"><div>${poster?'<img class="detail-poster" src="'+esc(poster)+'" alt="">':'<div class="poster poster-placeholder">No artwork</div>'}</div><div class="detail-content"><div class="eyebrow">${esc((meta.type||type).toUpperCase())} · NAVPLAY LIBRARY</div><h1>${esc(meta.name||'Untitled')}</h1><div class="detail-tags"><span class="tag">${esc(meta.releaseInfo||meta.year||'')}</span>${meta.imdbRating?'<span class="tag">★ '+esc(meta.imdbRating)+'</span>':''}${(meta.genres||[]).slice(0,3).map(g=>'<span class="tag">'+esc(g)+'</span>').join('')}</div><p>${esc(meta.description||'No description was provided by the metadata addon.')}</p><div class="hero-actions"><button class="button primary" id="load-streams">▶ Find streams</button><button class="button secondary" id="detail-save">${state.watchlist.some(x=>x.id===String(meta.id))?'♥ Saved':'♡ Add to watchlist'}</button></div><div id="streams-area"></div></div></div>`;
+    $('#detail-save').onclick=()=>{const key=String(meta.id);if(state.watchlist.some(x=>x.id===key))state.watchlist=state.watchlist.filter(x=>x.id!==key);else state.watchlist.push({...meta,id:key});store.set('watchlist',state.watchlist);updateCounts();$('#detail-save').textContent=state.watchlist.some(x=>x.id===key)?'♥ Saved':'♡ Add to watchlist';};
+    $('#load-streams').onclick=()=>loadStreams(meta);
+  }
+  async function loadStreams(meta) {
+    const area=$('#streams-area'); if(!area)return;
+    area.innerHTML='<div class="section-head"><div><h2>Available streams</h2><p>Checking enabled addons…</p></div></div>';
+    const type=meta.type||'movie'; let id=meta.id;
+    const results=await requestAll('stream',type,id);
+    state.activeStreams=results.flatMap(x=>(x.data.streams||[]).map(s=>({...s,_addon:x.addon.manifest.name})));
+    if(!state.activeStreams.length){area.innerHTML=empty('No streams returned','Your enabled addons did not provide a browser-playable stream for this title.');return;}
+    area.innerHTML='<div class="section-head"><div><h2>Available streams</h2><p>'+state.activeStreams.length+' option(s) from your addons</p></div></div><div class="stream-list">'+state.activeStreams.map((s,i)=>`<div class="stream-row"><div><b>${esc(s.name||s.title||s.description||'Stream '+(i+1))}</b><small>${esc(s._addon)} · ${esc(s.behaviorHints?.videoSize?Math.round(s.behaviorHints.videoSize/1048576)+' MB':'External source')}</small></div><button class="button primary" data-play-stream="${i}">Play ↗</button></div>`).join('')+'</div>';
+    area.querySelectorAll('[data-play-stream]').forEach(b=>b.onclick=()=>playStream(state.activeStreams[+b.dataset.playStream],meta));
+  }
+  async function playStream(stream,meta) {
+    const url=stream.url || stream.externalUrl;
+    if(!url){toast('This stream is not a direct browser URL (for example, torrent or native engine source).','error');return;}
+    let parsed;try{parsed=new URL(url);}catch{toast('Invalid stream URL.','error');return;}
+    if(!['http:','https:','blob:'].includes(parsed.protocol)){toast('This stream protocol is not supported in the browser.','error');return;}
+    const root=document.createElement('div');root.className='player-backdrop';
+    root.innerHTML=`<div class="player-shell"><div class="player-top"><b>${esc(meta.name||'Now playing')} · ${esc(stream.name||stream.title||stream._addon||'Stream')}</b><button class="close-button" aria-label="Close">✕</button></div><div class="video-wrap"><video controls playsinline crossorigin="anonymous"></video><div class="player-error"><div><b>Playback could not start</b><p class="player-note"></p></div></div></div><p class="player-note">Playback compatibility depends on your browser, codec support and the stream provider's CORS policy. NavPlay does not proxy or host this media.</p></div>`;
+    document.body.append(root); const video=$('video',root); const err=$('.player-error',root);
+    const close=()=>{try{video.pause();}catch{};if(video._hls)video._hls.destroy();if(video._dash)video._dash.reset();root.remove();};
+    $('.close-button',root).onclick=close; root.addEventListener('click',e=>{if(e.target===root)close();});
+    const fail=msg=>{err.classList.add('show');$('.player-note',err).textContent=msg;};
+    const ext=parsed.pathname.toLowerCase();
+    try {
+      if(ext.endsWith('.m3u8') && window.Hls?.isSupported()) {const h=new Hls();video._hls=h;h.loadSource(url);h.attachMedia(video);h.on(Hls.Events.ERROR,(_,data)=>{if(data.fatal)fail('HLS playback error: '+data.details);});}
+      else if(ext.endsWith('.mpd') && window.dashjs) {const d=dashjs.MediaPlayer().create();video._dash=d;d.initialize(video,url,true);d.on(dashjs.MediaPlayer.events.ERROR,()=>fail('DASH playback error.'));}
+      else {video.src=url;video.load();}
+      if(stream.subtitles?.length) stream.subtitles.forEach((s,i)=>{if(s.url){const t=document.createElement('track');t.kind='subtitles';t.label=s.lang||s.label||'Subtitle '+(i+1);t.srclang=s.lang||'und';t.src=s.url;video.append(t);}});
+      video.play().catch(()=>{});
+      video.addEventListener('error',()=>fail('The browser rejected this media format or the source blocked cross-origin playback.'));
+    } catch(e){fail(e.message);}
+  }
+  function openModal(title,body,onSubmit) {
+    modalRoot.innerHTML=`<div class="modal-backdrop"><div class="modal-card"><div class="modal-head"><h2>${esc(title)}</h2><button class="close-button" data-close>✕</button></div>${body}</div></div>`;
+    $('[data-close]',modalRoot).onclick=()=>modalRoot.innerHTML='';
+    $('.modal-backdrop',modalRoot).onclick=e=>{if(e.target.classList.contains('modal-backdrop'))modalRoot.innerHTML='';};
+    if(onSubmit) onSubmit(modalRoot);
+  }
+  function addAddonModal() {
+    openModal('Connect an addon',`<form id="addon-form"><div class="form-group"><label class="field-label" for="addon-url">Addon manifest URL</label><input id="addon-url" class="field" type="url" placeholder="https://example.com/manifest.json" required><p class="hint">Paste a complete manifest URL or the addon base URL. NavPlay will validate the manifest before saving it.</p></div><div class="notice">Only add sources you trust. Addon providers may receive your requests and IP address. NavPlay stores the URL locally and does not operate a media proxy.</div><div class="modal-actions"><button type="button" class="button secondary" data-close>Cancel</button><button class="button primary" type="submit">Connect addon</button></div></form>`,root=>{
+      $('#addon-form',root).onsubmit=async e=>{e.preventDefault();const btn=$('button[type=submit]',root);btn.disabled=true;btn.textContent='Checking…';
+        try{const addon=await loadManifest($('#addon-url',root).value);if(state.addons.some(a=>a.url===addon.url))throw new Error('This addon is already connected.');state.addons.push(addon);store.set('addons',state.addons);updateCounts();modalRoot.innerHTML='';toast('Connected '+addon.manifest.name);if(state.route==='addons')renderAddons();else location.hash='#discover';}
+        catch(err){toast(err.message,'error');btn.disabled=false;btn.textContent='Connect addon';}
+      };
+    });
+  }
+  function confirmAction(message,action){openModal('Please confirm',`<p class="page-subtitle">${esc(message)}</p><div class="modal-actions"><button class="button secondary" data-close>Cancel</button><button class="button danger" id="confirm-go">Confirm</button></div>`,root=>{$('#confirm-go',root).onclick=()=>{modalRoot.innerHTML='';action();};});}
+  function showLegal() {
+    openModal('About NavPlay',`<p class="page-subtitle">NavPlay is an independent, browser-based media interface. It is not affiliated with or endorsed by NuvioMedia, Stremio, TMDB or any addon provider.</p><div class="notice"><b>Open-source acknowledgement</b><br>NavPlay is inspired by the user-facing media-library and addon concepts of Nuvio Mobile. The original Nuvio Mobile project is maintained by NuvioMedia and is licensed under GPL-3.0. This repository contains an independent browser implementation and does not bundle the native Kotlin/MPV application.</div><p class="hint">This software is provided as-is, without warranty. Use only media sources and content you are authorized to access. See the repository's LICENSE and NOTICE files.</p><div class="modal-actions"><button class="button primary" data-close>Got it</button></div>`);
+  }
+  async function render() {
+    state.route=routeName(); setActiveNav(state.route); updateCounts();
+    const renderers={home:renderHome,discover:renderDiscover,search:renderSearch,watchlist:renderWatchlist,addons:renderAddons,settings:renderSettings};
+    await renderers[state.route]();
+    view.querySelectorAll('[data-open-add]').forEach(b=>b.onclick=addAddonModal);
+  }
+  window.addEventListener('hashchange',render);
+  $('#quick-add').onclick=addAddonModal; $('#quick-search').onclick=()=>location.hash='#search';
+  $('#about-button').onclick=showLegal;
+  document.querySelectorAll('.mobile-nav [data-route]').forEach(a=>a.addEventListener('click',()=>{document.querySelectorAll('.mobile-nav [data-route]').forEach(n=>n.classList.toggle('active',n===a));}));
+  updateCounts(); render();
+  if('serviceWorker' in navigator && location.protocol.startsWith('http')) window.addEventListener('load',()=>navigator.serviceWorker.register('./sw.js').catch(()=>{}));
+})();
