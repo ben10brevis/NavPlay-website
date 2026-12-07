@@ -119,7 +119,7 @@
   async function tmdbFetch(path) {
     const key=tmdbKey();
     if(!key) throw new Error('Add your TMDB API key in Settings to load movie discovery.');
-    const url=new URL('https://api.themoviedb.org/3/'+path.replace(/^\\//,''));
+    const url=new URL('https://api.themoviedb.org/3/'+path.replace(/^\//,''));
     url.searchParams.set('api_key',key);
     const response=await fetch(url.href,{headers:{Accept:'application/json'}});
     if(!response.ok) throw new Error('TMDB request failed (HTTP '+response.status+'). Check the API key in Settings.');
@@ -132,7 +132,7 @@
   }
   function tmdbCard(item) {
     const m=normalizeTmdb(item), saved=state.watchlist.some(x=>String(x.id)===m.id);
-    return `<article class="media-card" data-item="${esc(m.id)}" data-type="movie"><div class="poster">${m.poster?'<img loading="lazy" src="'+esc(m.poster)+'" alt="" onerror="this.style.display=\\'none\\'">':'<div class="poster-placeholder">'+esc(m.name)+'</div>'}<span class="poster-badge">MOVIE</span><button class="poster-save" data-save="${esc(m.id)}" title="Save to watchlist">${saved?'♥':'♡'}</button></div><div class="media-title" title="${esc(m.name)}">${esc(m.name)}</div><div class="media-meta">${esc(m.year)}${m.imdbRating?' · ★ '+esc(m.imdbRating):''}</div></article>`;
+    return `<article class="media-card" data-item="${esc(m.id)}" data-type="movie"><div class="poster">${m.poster?'<img loading="lazy" src="'+esc(m.poster)+'" alt="" onerror="this.style.display=\'none\'">':'<div class="poster-placeholder">'+esc(m.name)+'</div>'}<span class="poster-badge">MOVIE</span><button class="poster-save" data-save="${esc(m.id)}" title="Save to watchlist">${saved?'♥':'♡'}</button></div><div class="media-title" title="${esc(m.name)}">${esc(m.name)}</div><div class="media-meta">${esc(m.year)}${m.imdbRating?' · ★ '+esc(m.imdbRating):''}</div></article>`;
   }
   function bindTmdbCards(root=view) {
     root.querySelectorAll('[data-item^="tmdb:"]').forEach(el=>el.addEventListener('click',e=>{
