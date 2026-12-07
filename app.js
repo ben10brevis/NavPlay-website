@@ -291,22 +291,63 @@
     let parsed;try{parsed=new URL(url);}catch{toast('Invalid stream URL.','error');return;}
     if(!['http:','https:','blob:'].includes(parsed.protocol)){toast('This stream protocol is not supported in the browser.','error');return;}
     const root=document.createElement('div');root.className='player-backdrop';
-    root.innerHTML=`<div class="player-shell"><div class="player-top"><b>${esc(meta.name||'Now playing')} · ${esc(stream.name||stream.title||stream._addon||'Stream')}</b><button class="close-button" aria-label="Close">✕</button></div><div class="video-wrap"><video controls playsinline crossorigin="anonymous"></video><div class="player-error"><div><b>Playback could not start</b><p class="player-note"></p></div></div></div><p class="player-note">Playback compatibility depends on your browser, codec support and the stream provider's CORS policy. NavPlay does not proxy or host this media.</p></div>`;
+    root.innerHTML=`<div class="player-shell"><div class="player-top"><b>${esc(meta.name||'Now playing')} · ${esc(stream.name||stream.title||stream._addon||'Stream')}</b><button class="close-button" aria-label="Close">✕</button></div><div class="video-wrap"><video controls playsinline preload="metadata"></video><div class="player-error"><div><b>Playback could not start</b><p class="player-note"></p></div></div></div><p class="player-note">If playback fails, check the source format, browser codec support and provider CORS policy. NavPlay does not proxy or host this media.</p></div>`;
     document.body.append(root); const video=$('video',root); const err=$('.player-error',root);
     const close=()=>{try{video.pause();}catch{};if(video._hls)video._hls.destroy();if(video._dash)video._dash.reset();root.remove();};
     $('.close-button',root).onclick=close; root.addEventListener('click',e=>{if(e.target===root)close();});
     const fail=msg=>{err.classList.add('show');$('.player-note',err).textContent=msg;};
+    const mime=String(stream.behaviorHints?.mimeType||stream.mimeType||'').toLowerCase();
     const ext=parsed.pathname.toLowerCase();
+    const isHls=ext.endsWith('.m3u8')||mime.includes('mpegurl')||mime.includes('x-mpegurl');
+    const isDash=ext.endsWith('.mpd')||mime.includes('dash+xml');
+    const mediaError=()=>{
+      const code=video.error?.code;
+      const reasons={
+        1:'Playback was cancelled.',
+        2:'Network error while downloading the media. The host may be unavailable or blocking this request.',
+        3:'The browser could not decode this media. The video/audio codec may be unsupported.',
+        4:'The browser does not support this media source or its format.'
+      };
+      fail(reasons[code]||'The browser could not play this source. It may be unsupported or blocked by the media host.');
+    };
+    video.addEventListener('error',mediaError);
+    video.addEventListener('loadedmetadata',()=>err.classList.remove('show'),{once:true});
     try {
-      if(ext.endsWith('.m3u8') && window.Hls?.isSupported()) {const h=new Hls();video._hls=h;h.loadSource(url);h.attachMedia(video);h.on(Hls.Events.ERROR,(_,data)=>{if(data.fatal)fail('HLS playback error: '+data.details);});}
-      else if(ext.endsWith('.mpd') && window.dashjs) {const d=dashjs.MediaPlayer().create();video._dash=d;d.initialize(video,url,true);d.on(dashjs.MediaPlayer.events.ERROR,()=>fail('DASH playback error.'));}
-      else {video.src=url;video.load();}
+      if(isHls && window.Hls?.isSupported()) {
+        const h=new Hls({enableWorker:true});
+        video._hls=h;
+        h.on(Hls.Events.ERROR,(_,data)=>{
+          if(data.fatal) {
+            const detail=data.details||data.type||'unknown HLS error';
+            fail('HLS '+(data.type||'error')+': '+detail+'. The stream host may require CORS headers.');
+          }
+        });
+        h.loadSource(url); h.attachMedia(video);
+      } else if(isHls && video.canPlayType('application/vnd.apple.mpegurl')) {
+        video.src=url; video.load();
+      } else if(isDash && window.dashjs) {
+        const d=dashjs.MediaPlayer().create(); video._dash=d;
+        d.on(dashjs.MediaPlayer.events.ERROR,e=>fail('DASH playback error: '+(e?.event?.message||e?.error?.message||'source or network failure')+'.'));
+        d.initialize(video,url,false);
+      } else {
+        video.src=url; video.load();
+      }
       const subtitleResults=await requestAll('subtitles',meta.type||'movie',meta.id);
       const addonSubtitles=subtitleResults.flatMap(x=>x.data.subtitles||[]);
-      addonSubtitles.forEach((s,i)=>{if(s.url){const t=document.createElement('track');t.kind='subtitles';t.label=s.lang||s.label||'Subtitle '+(i+1);t.srclang=s.lang||'und';t.src=s.url;video.append(t);}});
-      video.play().catch(()=>{});
-      video.addEventListener('error',()=>fail('The browser rejected this media format or the source blocked cross-origin playback.'));
-    } catch(e){fail(e.message);}
+      addonSubtitles.forEach((sub,i)=>{
+        if(sub.url){
+          const track=document.createElement('track');track.kind='subtitles';
+          track.label=sub.lang||sub.label||'Subtitle '+(i+1);
+          track.srclang=sub.lang||'und';track.src=sub.url;video.append(track);
+        }
+      });
+      const attemptPlay=()=>video.play().catch(e=>{
+        if(e?.name==='NotAllowedError') toast('Press Play on the video — your browser requires a user gesture.','');
+        else if(e?.name!=='AbortError') fail('Could not start playback: '+(e?.message||e.name||'unknown error'));
+      });
+      if(video.readyState>=1) attemptPlay();
+      else video.addEventListener('loadedmetadata',attemptPlay,{once:true});
+    } catch(e){fail(e.message||'Unexpected player error.');}
   }
   function openModal(title,body,onSubmit) {
     modalRoot.innerHTML=`<div class="modal-backdrop"><div class="modal-card"><div class="modal-head"><h2>${esc(title)}</h2><button class="close-button" data-close>✕</button></div>${body}</div></div>`;
