@@ -1,0 +1,8 @@
+{
+    "name": "King",
+    "description": "KingLucius CS extensions repository.",
+    "manifestVersion": 1,
+    "pluginLists": [
+      "https://raw.githubusercontent.com/KingLucius/cs-extensions/builds/plugins.json"
+    ]
+}
